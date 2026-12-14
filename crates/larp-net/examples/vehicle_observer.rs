@@ -1,5 +1,6 @@
 //! Independent loopback client for the vehicle experiment. No graphics or game files.
 //! Run with a loopback endpoint, its public certificate fingerprint, a cache and a timeout.
+//! Add the expected asset digest to measure joining without requiring a driver.
 use larp_net::{Client, Event, Identity};
 use std::{
     net::SocketAddr,
@@ -19,6 +20,7 @@ fn main() {
         .parse::<u64>()
         .unwrap()
         .clamp(1, 900);
+    let asset = args.next();
     let start = Instant::now();
     let client = Client::connect_streaming(
         &addr,
@@ -40,6 +42,19 @@ fn main() {
         if client.joined() && !joined {
             joined = true;
             println!("observer joined elapsed_ms={}", start.elapsed().as_millis());
+            if let Some(hash) = &asset {
+                let (size, received, us) = client
+                    .downloads
+                    .as_ref()
+                    .and_then(|d| d.verified(hash))
+                    .expect("required asset missing");
+                println!(
+                    "verified size={size} received={received} reused={} time_us={us}",
+                    size - received
+                );
+                client.close();
+                return;
+            }
             client.emit("sixm-vehicle:sync", vec![]);
         }
         for event in client.events() {
@@ -93,6 +108,7 @@ fn main() {
         std::thread::sleep(Duration::from_millis(15));
     }
     client.close();
+    assert!(asset.is_none(), "timed out before asset verification");
     println!("observer distinct_states={count} max_from_first={peak:.2}m");
     assert!(
         count >= 2,
