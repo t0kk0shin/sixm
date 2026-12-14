@@ -948,13 +948,6 @@ pub fn tick(m: &Mod) {
                 }
             }
             combat::event(m, client, &view_now, &e);
-            #[cfg(windows)]
-            if let Event::Script { name, args } = &e
-                && name == "sixm-vehicle:bind"
-                && n.server.as_deref().and_then(|s| s.parse::<std::net::SocketAddr>().ok()).is_some_and(|a| a.ip().is_loopback())
-            {
-                crate::vehicle_lab::binding(client, args);
-            }
             if let Event::Script { name, args } = &e
                 && name == "sixm:traffic"
             {

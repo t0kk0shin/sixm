@@ -282,6 +282,10 @@ pub struct NetObject {
     /// Older servers leave it 0; older clients ignore it.
     #[serde(default)]
     pub owner_epoch: u32,
+    /// A server-assigned SHA-256 of required vehicle content. Travels with the
+    /// object in the reliable snapshot and on ownership changes, never in pose datagrams.
+    #[serde(default, rename = "asset", skip_serializing_if = "Option::is_none")]
+    pub vehicle_asset: Option<Box<str>>,
     /// Versioned full vehicle appearance (kit, preset, up to 64 fitted mod items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<VehicleLooks>,
@@ -1878,7 +1882,7 @@ mod vehicle_paint_tests {
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
         let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
-            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 78, paint));
@@ -1895,6 +1899,22 @@ mod vehicle_paint_tests {
         assert!(!o.cache_paint(2, 1, 77, updated));
         assert!(!o.cache_paint(2, 3, 77, updated));
         assert_eq!(o.paint, Some(paint));
+    }
+
+    #[test]
+    fn vehicle_asset_survives_handoffs_and_is_absent_for_stock_objects() {
+        let old = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#;
+        let mut car: NetObject = serde_json::from_str(old).unwrap();
+        assert_eq!(car.vehicle_asset, None);
+        assert!(serde_json::to_value(&car).unwrap().get("asset").is_none());
+        let digest = "ba".repeat(32);
+        car.vehicle_asset = Some(digest.clone().into_boxed_str());
+        car.assign_owner(17);
+        car.assign_owner(2);
+        let packet = serde_json::to_vec(&car).unwrap();
+        let late: NetObject = serde_json::from_slice(&packet).unwrap();
+        assert_eq!(late.vehicle_asset.as_deref(), Some(digest.as_str()));
+        assert_eq!((late.owner,late.owner_epoch), (2,2));
     }
 
     #[test]
@@ -2005,7 +2025,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            looks: None,
+            vehicle_asset: None, looks: None,
         };
         let v1 = VehicleLooks {
             version: 1,
@@ -2058,7 +2078,7 @@ mod vehicle_paint_tests {
             paint_epoch: None,
             paint: None,
             owner_epoch: 0,
-            looks: None,
+            vehicle_asset: None, looks: None,
         };
         let cop_car_looks = VehicleLooks {
             version: 1,

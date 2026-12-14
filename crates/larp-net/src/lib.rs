@@ -978,6 +978,79 @@ mod tests {
     }
 
     #[test]
+    fn streamed_vehicle_survives_handoff_late_join_and_zone_changes() {
+        use std::{fs, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
+        let root = std::env::temp_dir().join(format!("sixm-car-{}-{}",std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let dir=Temp(root);
+        let (_rt, server, addr)=serve();
+        let h=server.handle();
+        let store=h.streams();
+        let asset="vehicles/test.s6car";
+        fs::create_dir_all(dir.0.join("stream/vehicles")).unwrap();
+        let bytes=vec![42; 32769];
+        fs::write(dir.0.join("stream").join(asset), &bytes).unwrap();
+        let hash=tls::fingerprint(&bytes);
+        let files=store.scan("fleet",&dir.0,true,true).unwrap();
+        store.publish(store.preflight("fleet",files).unwrap()).unwrap();
+        store.rates((8192,16384));
+        let join=|name: &str| Client::connect_streaming(&addr,name,Identity::generate().unwrap(),
+            Some(&server.fingerprint),None,dir.0.join(name)).unwrap();
+        let a=join("A");
+        let b=join("B");
+        let aid=wait_for(&a,|v|v.players.len()==1).id.unwrap();
+        let bid=wait_for(&b,|v|v.players.len()==1).id.unwrap();
+        let fleet=Arc::new(());
+        let pos=[0.,5.,0.];
+        let until=Instant::now()+Duration::from_secs(4);
+        for i in 1.. {
+            a.send_state(PlayerState {seq:i, pos:[0.;3],..Default::default()});
+            b.send_state(PlayerState {seq:i, pos,..Default::default()});
+            if h.player(aid).unwrap().1.is_some() && h.player(bid).unwrap().1.is_some(){break}
+            assert!(Instant::now()<until);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(h.spawn_streamed_car(&fleet,aid,77,"wrong",asset).is_none());
+        let id=h.spawn_streamed_car(&fleet,aid,77,"fleet",asset).unwrap();
+        let check=|c: &Client,owner| {
+            let v=wait_for(c,|v|v.objects.get(&id).is_some_and(|o|o.owner==owner));
+            assert_eq!(v.objects[&id].vehicle_asset.as_deref(),Some(hash.as_str()));
+            let d=c.downloads.as_ref().unwrap();
+            assert_eq!(d.vehicle(None).as_deref(),Some(hash.as_str()));
+            assert!(d.vehicle(Some("wrong")).is_none());
+            assert_eq!(d.verified(&hash).unwrap().1,bytes.len() as u64);
+        };
+        check(&a,aid);
+        check(&b,aid);
+        let late=join("Late");
+        check(&late,aid);
+        let lid=late.view().id.unwrap();
+        b.send_state(PlayerState{seq:1500,seat:-1,seat_parent:id,vehicle:77,pos,flags:flags::DRIVER|flags::IN_VEHICLE,..Default::default()});
+        wait_for(&late,|v|v.states.get(&bid).is_some_and(|s|s.0.seat_parent==id));
+        b.take(id);
+        check(&late,bid);
+        assert!(h.set_zone(lid,1));
+        wait_for(&late,|v|!v.objects.contains_key(&id));
+        assert!(h.set_zone(lid,0));
+        check(&late,bid);
+        let later=join("Later");
+        check(&later,bid);
+        let legacy=Client::connect(&addr,"Legacy",Identity::generate().unwrap()).unwrap();
+        let view=wait_for(&legacy,|v|v.objects.contains_key(&id));
+        assert_eq!(view.objects[&id].model,77);
+        assert!(legacy.downloads.is_none());
+        h.stop_cars(&fleet);
+        for client in [&a,&b,&late,&later,&legacy] {
+            wait_for(client, |v|!v.objects.contains_key(&id));
+        }
+    }
+
+    #[test]
     fn manual_vehicle_paint_relays_and_replays_to_late_joiner() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();

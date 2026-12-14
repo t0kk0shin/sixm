@@ -112,6 +112,18 @@ pub struct Store {
     joining: Mutex<BTreeSet<String>>,
 }
 impl Store {
+    /// A resource can bind only its own published, required, bounded car file.
+    /// Read the immutable catalogue in memory. Never open a script-provided path.
+    pub(crate) fn vehicle(&self, resource: &str, path: &str) -> Option<Box<str>> {
+        let current = self.current.lock().ok()?;
+        let row = &current.as_ref()?.files.iter().find(|f| {
+            let r = &f.row;
+            r.resource == resource && r.path == path && r.required
+                && r.size <= 32 * 1024 * 1024 && r.path.ends_with(".s6car")
+        })?.row;
+        Some(row.hash.as_str().into())
+    }
+
     pub fn scan(&self, name: &str, dir: &Path, enabled: bool, required: bool) -> Result<Files,String> {
         let old = self.current.lock().unwrap().clone();
         let mut files = Vec::new();
@@ -315,6 +327,30 @@ impl Store {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn only_the_published_vehicle_in_this_resource_can_be_bound() {
+        let store = Store::default();
+        let hash = "76".repeat(32);
+        let publish = |path: &str, size, required| {
+            let row = Row { resource: "fleet".into(), path: path.into(), size, hash: hash.clone(), required };
+            let files = Files(vec![Source { root: "unopened".into(), row, modified: SystemTime::UNIX_EPOCH }]);
+            store.publish(store.preflight("fleet",files).unwrap()).unwrap();
+        };
+        let path = "vehicles/coupe.s6car";
+        assert_eq!(store.vehicle("fleet",path),None);
+        publish(path,5000,true);
+        assert_eq!(store.vehicle("fleet",path).as_deref(),Some(hash.as_str()));
+        assert_eq!(store.vehicle("other",path),None);
+        assert_eq!(store.vehicle("fleet","vehicles/other.s6car"),None);
+        publish(path,5000,false);
+        assert_eq!(store.vehicle("fleet",path),None);
+        publish(path,32 * 1024 * 1024 + 1,true);
+        assert_eq!(store.vehicle("fleet",path),None);
+        publish("no.ydr",2400,true);
+        assert_eq!(store.vehicle("fleet","no.ydr"),None);
+        store.remove("fleet");
+        assert_eq!(store.vehicle("fleet",path),None);
+    }
     #[test]
     fn data_only_and_bounded() {
         for bad in ["../a.ytd","/a.ytd","x\\a.ytd","con.ytd","a.exe","a.lua.ytd","x:y.ydr","a//b.yft"] {

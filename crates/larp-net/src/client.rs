@@ -1123,7 +1123,7 @@ mod order_tests {
         assert!(v.states.is_empty() && v.poses.is_empty());
 
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
         assert_eq!(v.object_history[&id].len(), 1);
@@ -1140,7 +1140,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
@@ -1168,7 +1168,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         let off = Some(VehicleLights::default());
@@ -1271,7 +1271,7 @@ mod order_tests {
 
         let (id, old, new) = (40, 2, 3);
         let car = |owner| NetObject { id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         // As the server hands it on and the receive loop takes `ServerMsg::Object`.
         let hand_over = |v: &mut View, owner| {
             let mut o = v.objects[&id].clone();
@@ -1325,7 +1325,7 @@ mod order_tests {
 
         let (id, a_id, b_id) = (41, 2, 3);
         let mut car = NetObject { id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, vehicle_asset: None, looks: None };
         let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
         let (first, second, theirs) = (station(0xA1), station(0xA2), station(0xB));
         let mut v = View::default();
@@ -1440,7 +1440,7 @@ mod old_server_tests {
                 paint_epoch: None,
                 paint: None,
                 owner_epoch: 0,
-                looks: None,
+                vehicle_asset: None, looks: None,
             })
             .collect();
         let welcome = ServerMsg::Welcome { id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None };

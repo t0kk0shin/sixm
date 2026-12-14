@@ -1,5 +1,5 @@
 //! Resource ownership is not steering ownership. Only opted-in script cars
-//! participate; no change to the wire format or to the admission of seats.
+//! participate. A streamed body stays on the server object through a handoff.
 use super::*;
 
 type Session = (u32, usize);
@@ -101,6 +101,18 @@ impl Handle {
     /// Opt-in only. Keep the same lock through pose lookup, allocation,
     /// registration and publication. Never clear old cars on a failed spawn.
     pub fn spawn_held_car(&self, instance: &Arc<()>, id: u32, model: u64) -> Option<u32> {
+        self.new_held_car(instance, id, model, None)
+    }
+
+    /// Like a held car, with a server-resolved asset published by the calling resource.
+    pub fn spawn_streamed_car(&self, instance: &Arc<()>, id: u32, model: u64,
+                              resource: &str, path: &str) -> Option<u32> {
+        let asset = self.streams().vehicle(resource, path)?;
+        self.new_held_car(instance, id, model, Some(asset))
+    }
+
+    fn new_held_car(&self, instance: &Arc<()>, id: u32, model: u64,
+                    asset: Option<Box<str>>) -> Option<u32> {
         let mut h = hub(&self.hub);
         let p = h.peers.get(&id)?;
         if model == 0 || !p.announced || p.conn.close_reason().is_some() { return None; }
@@ -111,8 +123,12 @@ impl Handle {
         if !pos.iter().all(|x| x.is_finite()) { return None; }
         let old = h.held(instance, holder);
         let (said, msg) = h.spawn_object(id, ObjectKind::Vehicle, model, pos, heading);
-        let Some(ServerMsg::Object { object }) = msg else { return None };
+        let Some(ServerMsg::Object { mut object }) = msg else { return None };
         let oid = object.id;
+        if let Some(asset) = asset {
+            object.vehicle_asset = Some(asset);
+            h.objects.get_mut(&oid)?.vehicle_asset = object.vehicle_asset.clone();
+        }
         h.grants.insert(oid, Grant { instance: instance.clone(), holder });
         h.tell_zone(zone, 0, &ServerMsg::Object { object });
         for car in old {

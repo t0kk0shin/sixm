@@ -717,9 +717,17 @@ impl Host {
         let h = self.handle.clone();
         // The model is a string: a Lua number can't hold 64 bits.
         let fleet = instance.clone();
+        let resource = vm.name().to_owned();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
-            let handoff = matches!(options, Value::Table(t) if matches!(t.raw_get::<Value>("handoff")?, Value::Boolean(true)));
+            let handoff = matches!(&options, Value::Table(t) if matches!(t.raw_get::<Value>("handoff")?, Value::Boolean(true)));
+            let asset = match &options {
+                Value::Table(t) => t.raw_get::<Option<String>>("asset")?,
+                _ => None,
+            };
             Ok(u64::from_str_radix(&model, 16).ok().and_then(|model| {
+                if let Some(path) = asset {
+                    return h.spawn_streamed_car(&fleet, id, model, &resource, &path);
+                }
                 if handoff { h.spawn_held_car(&fleet, id, model) } else { h.spawn_car(id, model, 5.0) }
             }))
         })?;

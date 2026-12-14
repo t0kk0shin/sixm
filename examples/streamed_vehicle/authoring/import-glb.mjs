@@ -105,8 +105,8 @@ export function textureRGB(b) {
 }
 
 const axes={
-  gt3rs:[-1,0,0,0, 0,0,1,0, 0,1,0,0, 0,0,0,1], // +Z forward and +Y up means -X is the driver's right
-  spectral:[0,1,0,0, 0,0,1,0, -1,0,0,0, 0,0,0,1],
+  zForwardSwapLR:[-1,0,0,0, 0,0,1,0, 0,1,0,0, 0,0,0,1], // +Z forward and +Y up means -X is the driver's right
+  xForward:[0,1,0,0, 0,0,1,0, -1,0,0,0, 0,0,0,1],
   gltf:[1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,0,0,1] // GLTF -Z forward
 };
 function choosePart(name,from) {
@@ -120,7 +120,6 @@ function choosePart(name,from) {
 function surface(m,profile) {
   const p=m.pbrMetallicRoughness??nospec,name=(m.name??'').toLowerCase();
   const base=(p.baseColorFactor??[1,1,1,1]).slice(0,3);
-  if(profile==='spectral'&&name.includes('carbon fiber'))base.fill(.021);
   const emi=m.emissiveFactor?.some(v=>v>0);
   const metallic=p.metallicFactor??1, rough=p.roughnessFactor??1;
   const clear=m.extensions?.KHR_materials_clearcoat?.clearcoatFactor??0;
@@ -150,7 +149,7 @@ export function compile(input,profile='gltf'){
     const a=times(parent,transform(node)),n=normalBasis(a);
     const candidate=choosePart(name,0);
     // This author's scene labels are in the source coordinate system.
-    const group=!candidate?part:profile==='gt3rs'?1+((candidate-1)^1):candidate;
+    const group=!candidate?part:profile==='zForwardSwapLR'?1+((candidate-1)^1):candidate;
     if(group>0&&(!pivots[group-1]||/(_Tire$|^wheel_(front|rear)_[LR]$)/i.test(name)))pivots[group-1]=point(a,[0,0,0]);
     if(node.mesh!==undefined)for(const p of get(g.meshes,node.mesh).primitives){
       assert((p.mode??4)===4&&p.indices!==undefined,'expected indexed triangles');
@@ -213,7 +212,7 @@ export function compile(input,profile='gltf'){
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){
   const [src,profile,target]=process.argv.slice(2);
-  assert(src&&target&&path.extname(target)==='.s6car','use node import-glb.mjs input.glb gt3rs output.s6car');
+  assert(src&&target&&path.extname(target)==='.s6car','use node import-glb.mjs input.glb gltf output.s6car');
   const {data,report}=compile(fs.readFileSync(src),profile);
   fs.writeFileSync(target,data);fs.writeFileSync(target+'.json',JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report,null,2));

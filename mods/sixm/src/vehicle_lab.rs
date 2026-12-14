@@ -8,23 +8,29 @@ use std::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 mod chassis;
-pub(crate) use chassis::binding;
+pub(crate) use chassis::observe;
 
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
 struct Frame {
     car: [f32; 4],     // ground position and yaw in radians
-    angles: [f32; 4],  // pitch, roll, wheel spin, steering
+    angles: [f32; 4],  // pitch, roll, signed wheel travel in metres, steering
     camera: [f32; 4],  // eye and yaw
     options: [f32; 4], // camera pitch, exposure, shadow offset, reserved
     flags: u32,
     shot: u32,
+    digest: [u8; 32],
+    object: u32,
+    epoch: u32,
+    surface: [f32; 4],  // game hours, wetness, overcast, speed
+    response: [f32; 4], // body health, local impact vector, brake
+    switches: [u32; 2], // lights, doors and engine, broken parts
 }
 
 type SendFrame = extern "C" fn(Frame) -> u32;
 pub(crate) struct Session {
     send: SendFrame,
-    control: PathBuf,
+    control: Option<PathBuf>,
     next: Instant,
     previous: String,
     car: Option<[f32; 4]>,
@@ -34,6 +40,8 @@ pub(crate) struct Session {
     ready: u32,
     count: u64,
     expected: Option<String>,
+    selected: Option<Box<str>>,
+    digest: [u8; 32],
     connected: Option<std::sync::Arc<larp_net::streams::Downloads>>,
     chassis: chassis::Chassis,
 }
@@ -42,32 +50,43 @@ impl Session {
         if std::env::var("SIXM_VEHICLE_LAB").as_deref() != Ok("1") {
             return None;
         }
-        let control = PathBuf::from(std::env::var_os("SIXM_VEHICLE_CONTROL")?);
+        let control = std::env::var_os("SIXM_VEHICLE_CONTROL").map(PathBuf::from);
         let expected = std::env::var("SIXM_VEHICLE_HASH").ok();
-        if let Some(hash) = &expected {
-            if hash.len() != 64 || !hash.bytes().all(|x| x.is_ascii_hexdigit()) {
-                return None;
-            }
-            let cache = m.data_dir().join("stream-cache").join(hash);
-            if PathBuf::from(std::env::var_os("SIXM_VEHICLE_FILE")?) != cache {
-                m.log("vehicle stream: renderer should only open the pinned cache item");
-                return None;
-            }
+        let cache = std::env::var_os("SIXM_VEHICLE_CACHE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|p| PathBuf::from(p).join("larp/mods-data/sixm/stream-cache"))
+            })?;
+        if cache != m.data_dir().join("stream-cache") {
+            m.log("vehicle stream: player and mod cache paths must match");
+            return None;
         }
-        // SAFETY: the main executable outlives this mod. This is the local lab's versioned
-        // renderer extension with the repr(C) Frame ABI agreed between the two builds.
-        let send = unsafe {
-            let player = GetModuleHandleW(std::ptr::null());
-            if player.is_null() {
-                return None;
+        // The stock path is a reference for A/B tests. It never calls into the
+        // optional renderer and never sends the success code that hides the body.
+        extern "C" fn stock(_: Frame) -> u32 {
+            0
+        }
+        let send: SendFrame = if std::env::var("SIXM_VEHICLE_NATIVE").as_deref() == Ok("1") {
+            m.log("vehicle lab: stock rendering only, custom pass disabled");
+            stock
+        } else {
+            // SAFETY: the main executable outlives this mod. This is the local lab's versioned
+            // renderer extension with the repr(C) Frame ABI agreed between the two builds.
+            unsafe {
+                let player = GetModuleHandleW(std::ptr::null());
+                if player.is_null() {
+                    return None;
+                }
+                let Some(proc) = GetProcAddress(player, c"SixMVehicleFrameV2".as_ptr().cast())
+                else {
+                    m.log("vehicle lab: this player does not provide the renderer extension");
+                    return None;
+                };
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, SendFrame>(proc)
             }
-            let Some(proc) = GetProcAddress(player, c"SixMVehicleFrameV1".as_ptr().cast()) else {
-                m.log("vehicle lab: this player does not provide the renderer extension");
-                return None;
-            };
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, SendFrame>(proc)
         };
-        m.log("vehicle lab: found player v1, waiting for private world");
+        m.log("vehicle lab: waiting for private world");
         Some(Self {
             send,
             control,
@@ -80,6 +99,8 @@ impl Session {
             ready: 0,
             count: 0,
             expected,
+            selected: None,
+            digest: [0; 32],
             connected: None,
             chassis: chassis::Chassis::default(),
         })
@@ -90,6 +111,7 @@ impl Session {
         if local.is_none() || !world::screen_faded_in(m) {
             if local.is_none() {
                 self.connected = None;
+                self.selected = None;
                 self.chassis.reset(m);
             }
             self.chassis.restore(m);
@@ -101,21 +123,46 @@ impl Session {
             }
             return;
         }
-        if let Some(hash) = &self.expected {
-            let Some(current) = local else { return };
-            if !self
-                .connected
-                .as_ref()
-                .is_some_and(|d| std::sync::Arc::ptr_eq(d, &current))
-            {
-                let Some((size, received, us)) = current.verified(hash) else {
+        let Some(current) = local else { return };
+        if !self
+            .connected
+            .as_ref()
+            .is_some_and(|d| std::sync::Arc::ptr_eq(d, &current))
+        {
+            self.chassis.reset(m);
+            self.selected = None;
+            self.previous.clear();
+            self.ready = 0;
+            self.flags = 0;
+            self.car = None;
+            (self.send)(Frame::default());
+            self.connected = Some(current.clone());
+            // The hash comes from this verified connection. Pinning is optional
+            // with a single required vehicle. Ambiguous catalogues stay stock.
+            let Some(hash) = current.vehicle(self.expected.as_deref()) else {
+                m.log("vehicle stream: no unique required vehicle matched this connection");
+                return;
+            };
+            let Some((size, received, us)) = current.verified(&hash) else {
+                return;
+            };
+            for (i, b) in self.digest.iter_mut().enumerate() {
+                let Ok(value) = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16) else {
                     return;
                 };
-                self.chassis.reset(m);
-                self.previous.clear();
-                self.connected = Some(current);
-                m.log(&format!("vehicle stream: verified {} size={size} received={received} reused={} time_us={us}", &hash[..12], size-received));
+                *b = value;
             }
+            m.log(&format!("vehicle stream: verified {} size={size} received={received} reused={} time_us={us}", &hash[..12], size-received));
+            self.selected = Some(hash);
+        }
+        let Some(hash) = self.selected.as_deref() else {
+            return;
+        };
+        if current.verified(hash).is_none() {
+            self.chassis.reset(m);
+            self.selected = None;
+            (self.send)(Frame::default());
+            return;
         }
         self.ready = self.ready.saturating_add(1);
         if self.ready < 35 {
@@ -156,7 +203,10 @@ impl Session {
         let poll = now >= self.next;
         if poll {
             self.next = now + Duration::from_millis(125);
-            let line = std::fs::read_to_string(&self.control).unwrap_or_default();
+            let line = match &self.control {
+                Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+                None => "watch 0 0 -0.391 0 19 0 1 0".to_owned(),
+            };
             if line != self.previous && line.len() < 1024 {
                 self.previous = line.clone();
                 let mut words = line.split_whitespace();
@@ -174,7 +224,7 @@ impl Session {
                         if self.connected.is_some() =>
                     {
                         self.chassis.start(op == "drive", *offset, op == "watch");
-                        // Warm the renderer at the player's location while waiting for the object.
+                        // Keep local controls while waiting for the exact bound object.
                         self.car = Some([p.x, p.y, p.z - 8., 0.]);
                     }
                     ("roads", _) => {
@@ -286,9 +336,7 @@ impl Session {
         let mut angles = [0.; 4];
         let mut matched = false;
         if self.chassis.active {
-            if let (Some(d), Some(hash)) = (&self.connected, &self.expected)
-                && let Some((pose, a)) = self.chassis.frame(m, ped, d, hash, now)
-            {
+            if let Some((pose, a)) = self.chassis.frame(m, ped, &current, hash, now) {
                 self.car = Some(pose);
                 angles = a;
                 matched = true;
@@ -297,11 +345,22 @@ impl Session {
                 self.car = Some([p.x, p.y, p.z - 8., 0.]);
             }
         }
+        let effects = self.chassis.effects;
         let status = (self.send)(Frame {
+            digest: self.digest,
+            object: if matched { effects.object } else { 0 },
+            epoch: effects.epoch,
+            surface: effects.surface,
+            response: effects.response,
+            switches: effects.switches,
             car: self.car.unwrap_or_default(),
             camera,
             options: [rot.x, self.gains[0], self.gains[1], 0.],
-            flags: self.flags,
+            flags: if self.chassis.active && !matched {
+                0
+            } else {
+                self.flags
+            },
             shot: self.shot,
             angles,
         });

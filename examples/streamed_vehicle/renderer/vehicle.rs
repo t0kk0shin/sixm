@@ -25,7 +25,14 @@ pub struct Frame {
     options: [f32; 4],
     flags: u32,
     shot: u32,
+    digest: [u8; 32],
+    object: u32,
+    epoch: u32,
+    surface: [f32; 4],
+    response: [f32; 4],
+    switches: [u32; 2],
 }
+const _: () = assert!(std::mem::size_of::<Frame>() == 152);
 static HISTORY: Mutex<motion::History> = Mutex::new(motion::History::new());
 fn trace() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
@@ -33,52 +40,62 @@ fn trace() -> bool {
 }
 static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU32 = AtomicU32::new(0);
-static RENDERER: OnceLock<Option<gpu::Pass>> = OnceLock::new();
-static INPUT: OnceLock<Mutex<Option<mesh::Mesh>>> = OnceLock::new();
+#[derive(Default)]
+struct Model {
+    init: OnceLock<()>,
+    input: OnceLock<Mutex<Option<mesh::Mesh>>>,
+    renderer: OnceLock<Option<gpu::Pass>>,
+}
+type Key = [u8; 32];
+type Models = std::collections::BTreeMap<Key, std::sync::Arc<Model>>;
+static MODELS: Mutex<Models> = Mutex::new(Models::new());
+static LAST_DRAW: Mutex<Option<(Key, u32, u32)>> = Mutex::new(None);
 
-fn prepare() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        let job = std::thread::Builder::new()
-            .name("vehicle-prepare".into())
-            .spawn(|| {
-                let started = Instant::now();
-                let path = std::path::PathBuf::from(
-                    std::env::var_os("SIXM_VEHICLE_FILE").unwrap_or_default(),
-                );
-                let m = mesh::Mesh::read(&path)
-                    .map_err(|reason| tracing::warn!(reason, "vehicle lab: invalid file"))
-                    .ok();
-                let decode_us = started.elapsed().as_micros() as u64;
-                let ready = m.is_some() && gpu::warm_up();
-                tracing::info!(
-                    ready,
-                    decode_us,
-                    prepare_us = started.elapsed().as_micros() as u64,
-                    "vehicle lab: worker complete"
-                );
-                let _ = INPUT.set(Mutex::new(if ready { m } else { None }));
-            });
-        if job.is_err() {
-            let _ = INPUT.set(Mutex::new(None));
-        }
+fn model(digest: Key) -> Option<std::sync::Arc<Model>> {
+    let mut all = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = all.get(&digest) {
+        return Some(entry.clone());
+    }
+    // A small persistent set avoids retiring any resource still in a command list.
+    if all.len() >= 3 || digest == [0; 32] {
+        return None;
+    }
+    let entry = std::sync::Arc::new(Model::default());
+    all.insert(digest, entry.clone());
+    Some(entry)
+}
+
+fn prepare(digest: Key) {
+    let Some(entry) = model(digest) else { return };
+    entry.init.get_or_init(|| {
+        let worker=entry.clone();
+        let job=std::thread::Builder::new().name("vehicle-prepare".into()).spawn(move||{
+            use std::fmt::Write;
+            let started=Instant::now();
+            let dir=std::env::var_os("SIXM_VEHICLE_CACHE").map(std::path::PathBuf::from)
+                .or_else(||std::env::var_os("LOCALAPPDATA").map(|p|std::path::PathBuf::from(p).join("larp/mods-data/sixm/stream-cache")));
+            let mut key=String::with_capacity(64);
+            for b in digest {let _=write!(key,"{b:02x}");}
+            let m=dir.and_then(|d|mesh::Mesh::read(&d.join(&key))
+                .map_err(|reason|tracing::warn!(reason,"vehicle lab: invalid asset")).ok());
+            let decode_us=started.elapsed().as_micros() as u64;
+            let ready=m.is_some() && gpu::warm_up();
+            tracing::info!(ready,decode_us,prepare_us=started.elapsed().as_micros() as u64,asset=%&key[..12],"vehicle lab: worker complete");
+            let _=worker.input.set(Mutex::new(if ready{m}else{None}));
+        });
+        if job.is_err(){let _=entry.input.set(Mutex::new(None));}
     });
 }
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SIXM_VEHICLE_LAB").as_deref() == Ok("1")
-            && std::env::var_os("SIXM_VEHICLE_FILE").is_some()
-    })
+    *ON.get_or_init(|| std::env::var("SIXM_VEHICLE_LAB").as_deref() == Ok("1"))
 }
 pub fn submit(f: Frame) -> u32 {
     if !enabled() {
         return 0;
     }
-    if f.flags & 1 != 0 {
-        prepare();
-    }
+
     static LAST_SHOT: AtomicU32 = AtomicU32::new(0);
     if f.shot != 0 && LAST_SHOT.swap(f.shot, Relaxed) != f.shot {
         crate::capture::key();
@@ -89,7 +106,12 @@ pub fn submit(f: Frame) -> u32 {
             .chain(f.angles)
             .chain(f.camera)
             .chain(f.options)
+            .chain(f.surface)
+            .chain(f.response)
             .all(|v| v.is_finite() && v.abs() < 1e5);
+    if valid {
+        prepare(f.digest);
+    }
     HISTORY
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -102,6 +124,12 @@ pub fn submit(f: Frame) -> u32 {
         return 0;
     }
     let status = STATUS.load(Relaxed);
+    if status == 2
+        && *LAST_DRAW.lock().unwrap_or_else(|e| e.into_inner())
+            != Some((f.digest, f.object, f.epoch))
+    {
+        return 1;
+    }
     // A paused game or a long frame is not evidence of a missed draw.
     // Only restore the stock mesh if frames actually went by without us.
     if status == 2 && crate::queue::presented().saturating_sub(LAST_PRESENT.load(Relaxed)) > 2 {
@@ -128,9 +156,11 @@ fn crop(params: &gpu::Params, size: [u32; 2]) -> [f32; 4] {
     let full = [0., 0., size[0] as f32, size[1] as f32];
     let mut lo = [full[2], full[3]];
     let mut hi = [0.0f32; 2];
-    for x in [-1.92, 1.92] {
-        for y in [-3.02, 3.02] {
-            for z in [-0.41, 1.86] {
+    let ex = params[8][3] + 0.82;
+    let ey = params[9][0] + 0.86;
+    for x in [-ex, ex] {
+        for y in [-ey, ey] {
+            for z in [-0.41, params[9][1] + 0.22] {
                 let p = sub([x, y, z], head(params[0]));
                 let w = dot(p, head(params[3]));
                 if w < 0.04 {
@@ -255,8 +285,14 @@ pub(crate) fn draw(
     {
         return;
     }
-    let Some(input) = INPUT.get() else { return };
-    let Some(pass) = RENDERER.get_or_init(|| {
+    let Some(entry) = model(f.digest) else {
+        STATUS.store(4, Relaxed);
+        return;
+    };
+    let Some(input) = entry.input.get() else {
+        return;
+    };
+    let Some(pass) = entry.renderer.get_or_init(|| {
         let mesh = input.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let built = gpu::Pass::create(list, &mesh);
         if built.is_none() {
@@ -267,7 +303,7 @@ pub(crate) fn draw(
         STATUS.store(4, Relaxed);
         return;
     };
-    let mut v: gpu::Params = [[0.; 4]; 12];
+    let mut v: gpu::Params = [[0.; 4]; 14];
     v[0] = row(local(f, d), f.options[1]);
     v[1] = row(local(f, right), scale[0]);
     v[2] = row(local(f, up), scale[1]);
@@ -279,10 +315,13 @@ pub(crate) fn draw(
         upscale[1] as f32,
     ];
     v[5] = [da, db, jitter[0], jitter[1]];
-    v[6] = row(local(f, [-0.54, 0.59, 0.6]), f32::from_bits(f.flags));
-    v[7] = [f.options[2], pre, 0., 0.];
-    v[8] = row(local(f, [0., 0., 1.]), 0.);
-    v[9] = f.angles;
+    let [hour, wet, cloud, speed] = f.surface;
+    let hour_angle = (hour - 12.) * std::f32::consts::PI / 12.;
+    let sun = [-hour_angle.sin(), 0.48, (hour_angle.cos() * 0.88).max(0.12)];
+    v[6] = row(local(f, sun), f32::from_bits(f.flags));
+    v[7] = [f.options[2], pre, hour, cloud];
+    v[8] = row(local(f, [0., 0., 1.]), pass.extent[0]);
+    v[9] = [pass.extent[1], pass.extent[2], f.angles[2], f.angles[3]];
     v[10] = crop(&v, upscale);
     v[11] = [
         f32::from_bits(pass.vertex_stride),
@@ -290,6 +329,16 @@ pub(crate) fn draw(
         pass.pivots[0][1],
         pass.pivots[2][1],
     ];
+    v[12] = [
+        f.response[0],
+        f.switches[0] as f32,
+        f.switches[1] as f32,
+        wet,
+    ];
+    v[13] = [f.response[1], f.response[2], speed, f.response[3]];
+    if trace() && id % 30 == 0 {
+        tracing::info!(id,object=f.object,epoch=f.epoch,effects=?v[12],response=?v[13],surface=?f.surface,"vehicle environment");
+    }
     if pass.dispatch(
         list,
         state,
@@ -299,6 +348,7 @@ pub(crate) fn draw(
         &v,
         [v[10][2] as u32, v[10][3] as u32],
     ) {
+        *LAST_DRAW.lock().unwrap_or_else(|e| e.into_inner()) = Some((f.digest, f.object, f.epoch));
         LAST_PRESENT.store(crate::queue::presented() + 1, Relaxed);
         STATUS.store(2, Relaxed);
     } else {

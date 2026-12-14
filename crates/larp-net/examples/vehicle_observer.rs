@@ -55,34 +55,44 @@ fn main() {
                 client.close();
                 return;
             }
-            client.emit("sixm-vehicle:sync", vec![]);
         }
         for event in client.events() {
-            match event {
-                Event::Refused(_) | Event::Disconnected(_) => panic!("observer connection ended"),
-                Event::Script { name, args } if name == "sixm-vehicle:bind" && args.len() == 3 => {
-                    let id = u32::try_from(args[0].as_u64().unwrap()).unwrap();
-                    let owner = u32::try_from(args[1].as_u64().unwrap()).unwrap();
-                    let hash = args[2].as_str().unwrap();
-                    let (size, received, us) = client
-                        .downloads
-                        .as_ref()
-                        .unwrap()
-                        .verified(hash)
-                        .expect("unverified stream");
-                    println!(
-                        "observer binding id={id} owner={owner} digest={hash} size={size} received={received} reused={} time_us={us}",
-                        size - received
-                    );
-                    binding = Some((id, owner));
-                }
-                _ => {}
+            if let Event::Refused(_) | Event::Disconnected(_) = event {
+                panic!("observer connection ended");
             }
         }
-        if let Some((id, owner)) = binding
+        if joined
+            && let Some((id, owner, epoch, hash)) = client.with_view(|v| {
+                let object = v
+                    .objects
+                    .values()
+                    .find(|o| o.vehicle_asset.is_some() && Some(o.owner) != v.id)?;
+                let key = object.vehicle_asset.as_deref()?;
+                let next = (object.id, object.owner, object.owner_epoch);
+                if binding == Some(next) {
+                    return None;
+                }
+                Some((object.id, object.owner, object.owner_epoch, key.to_owned()))
+            })
+        {
+            let downloads = client.downloads.as_ref().unwrap();
+            assert_eq!(
+                downloads.vehicle(Some(&hash)).as_deref(),
+                Some(hash.as_str())
+            );
+            let (size, received, us) = downloads.verified(&hash).expect("unverified vehicle");
+            println!(
+                "observer binding id={id} owner={owner} epoch={epoch} digest={hash} size={size} received={received} reused={} time_us={us}",
+                size - received
+            );
+            binding = Some((id, owner, epoch));
+            seen = None;
+        }
+        if let Some((id, owner, epoch)) = binding
             && let Some((seq, p, speed, lights, body)) = client.with_view(|view| {
                 let object = view.objects.get(&id)?;
                 if object.owner != owner
+                    || object.owner_epoch != epoch
                     || view.id == Some(owner)
                     || object.model != 0x3d45_e1e6_9ec0_9232
                 {

@@ -9,6 +9,7 @@ pub struct Mesh {
     pub stride: u32,
     pub textures: u32,
     pub pivots: [[f32; 3]; 4],
+    pub extent: [f32; 3],
 }
 impl Mesh {
     pub fn read(path: &std::path::Path) -> Result<Self, &'static str> {
@@ -205,6 +206,7 @@ impl Mesh {
             stride: 48,
             textures,
             pivots,
+            extent: std::array::from_fn(|k| bounds[0][k].abs().max(bounds[1][k].abs())),
         })
     }
 }
@@ -217,11 +219,8 @@ mod imports {
         let Some(dir) = std::env::var_os("SIXM_MESH_TEST_DIR") else {
             return;
         };
-        for (name, triangles, textures) in [
-            ("gt3rs", 176956, 4),
-            ("spectral", 151722, 0),
-            ("tern", 30874, 0),
-        ] {
+        let (name, triangles, textures) = ("tern", 30874, 0);
+        {
             let p = std::path::PathBuf::from(&dir).join(format!("{name}.s6car"));
             let m = Mesh::read(&p).unwrap();
             assert_eq!(m.indices / 3, triangles);

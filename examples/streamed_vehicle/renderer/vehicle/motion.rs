@@ -51,7 +51,11 @@ fn mix(a: Frame, b: Frame, t: f32) -> Frame {
     let mut r = if t < 0.5 { a } else { b };
     for i in 0..3 {
         r.car[i] = a.car[i] + (b.car[i] - a.car[i]) * t;
-        r.angles[i] = arc(a.angles[i], b.angles[i], t);
+        r.angles[i] = if i == 2 {
+            a.angles[i] + (b.angles[i] - a.angles[i]) * t
+        } else {
+            arc(a.angles[i], b.angles[i], t)
+        };
     }
     r.car[3] = arc(a.car[3], b.car[3], t);
     r.angles[3] = a.angles[3] + (b.angles[3] - a.angles[3]) * t;
@@ -71,6 +75,9 @@ impl History {
             let d = sub(head(frame.car), head(s.frame.car));
             dot(d, d) > 36.
                 || frame.flags != s.frame.flags
+                || frame.digest != s.frame.digest
+                || frame.object != s.frame.object
+                || frame.epoch != s.frame.epoch
                 || at.saturating_duration_since(s.at) > WINDOW
         }) {
             self.0.clear();

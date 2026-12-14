@@ -166,16 +166,28 @@ pub struct Downloads {
     received:AtomicU64,
     reused:AtomicU64,
     verified:Mutex<BTreeMap<String,(u64,u64,u64)>>,
+    vehicles:Mutex<BTreeSet<Box<str>>>,
 }
 impl Downloads {
     pub fn new(root:PathBuf)->Arc<Self> {
         Arc::new(Self {root,state:Mutex::default(),stop:AtomicBool::new(false),
-            received:AtomicU64::new(0),reused:AtomicU64::new(0),verified:Mutex::default()})
+            received:AtomicU64::new(0),reused:AtomicU64::new(0),verified:Mutex::default(),vehicles:Mutex::default()})
     }
     /// Only for bytes verified during this connection. (Size, bytes received, microseconds.)
     pub fn verified(&self, expected: &str) -> Option<(u64,u64,u64)> {
         if self.stop.load(Relaxed) { return None; }
         self.verified.lock().ok()?.get(expected).copied()
+    }
+    /// Only expose required, bounded vehicle digests after this connection
+    /// has finished verifying the whole required group. No script path or cached filename.
+    pub fn vehicle(&self, pin: Option<&str>) -> Option<Box<str>> {
+        if self.stop.load(Relaxed) { return None; }
+        let entries = self.vehicles.lock().ok()?;
+        match pin {
+            Some(key) => entries.get(key).cloned(),
+            None if entries.len()==1 => entries.first().cloned(),
+            _ => None,
+        }
     }
     pub fn cancel(&self) { self.stop.store(true,Relaxed); }
     /// Refresh browser admission only during an explicit prompt or progress.
@@ -377,6 +389,9 @@ impl Downloads {
         let token=|group:&str| tls::fingerprint(format!("{peer}:{group}:{json}").as_bytes());
         if required {
             self.clone().run(conn.clone(),rows.clone(),token("required"),total,true).await?;
+            *self.vehicles.lock().unwrap() = rows.iter()
+                .filter(|r| r.required && r.size<=32*1024*1024 && r.path.ends_with(".s6car"))
+                .map(|r| Box::<str>::from(r.hash.as_str())).collect();
             send.write_all(&[1]).await.map_err(|e|Error::Io(e.to_string()))?;
         }
         if !rows.iter().any(|r| !r.required) {return Ok(None);}

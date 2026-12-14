@@ -49,6 +49,11 @@ pub struct Damage {
     parts: u32,
 }
 
+#[cfg(windows)]
+pub(crate) fn vehicle_condition(s: &PlayerState) -> Option<(f32,u32)> {
+    Damage::unpack(s).map(|d| (d.body,d.parts))
+}
+
 impl Damage {
     fn pack(self) -> [f32; 3] {
         [self.body, 0.0, (self.parts | SENT) as f32]

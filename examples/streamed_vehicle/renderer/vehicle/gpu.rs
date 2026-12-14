@@ -27,11 +27,13 @@ pub struct Pass {
     pub vertex_stride: u32,
     pub texture_table: u32,
     pub pivots: [[f32; 3]; 4],
+    pub extent: [f32; 3],
+    environment: ID3D12Resource,
 }
 const GROUPS: u32 = 64;
 const VIEWS: u32 = 3;
-const WORDS: u32 = 48;
-pub type Params = [[f32; 4]; 12];
+const WORDS: u32 = 56;
+pub type Params = [[f32; 4]; 14];
 
 fn upload(b: &[u8]) -> Option<ID3D12Resource> {
     let host = host::host()?;
@@ -85,6 +87,7 @@ fn pipeline(
             host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             table,
+            host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         ],
     )?;
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/car.dxil"));
@@ -241,6 +244,11 @@ impl Pass {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 "vehicle wheel scratch",
             )?;
+            let environment = buffer(
+                256,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "vehicle illumination",
+            )?;
             list.keep(&build);
             for ((target, _, _), geom) in bottom.iter().zip(&geometry) {
                 let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -282,6 +290,8 @@ impl Pass {
                 vertex_stride: m.stride,
                 texture_table: index_start + m.indices * 4,
                 pivots: m.pivots,
+                extent: m.extent,
+                environment,
             })
         }
     }
@@ -303,7 +313,11 @@ impl Pass {
                     super::wheels::transform([0.; 3], 0., 0.)
                 } else {
                     let pivot = self.pivots[*part - 1];
-                    super::wheels::transform(pivot, spin, if *part < 3 { steer } else { 0. })
+                    super::wheels::transform(
+                        pivot,
+                        spin / pivot[2].abs().max(0.10),
+                        if *part < 3 { steer } else { 0. },
+                    )
                 };
                 row.copy_from_slice(&super::wheels::instance(
                     blas.GetGPUVirtualAddress(),
@@ -407,7 +421,8 @@ impl Pass {
                     },
                 },
             };
-            let id = (self.next.fetch_add(1, Relaxed) % GROUPS) * VIEWS;
+            let serial = self.next.fetch_add(1, Relaxed);
+            let id = (serial % GROUPS) * VIEWS;
             let cpu = |i| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: self.views.GetCPUDescriptorHandleForHeapStart().ptr
                     + ((id + i) * self.stride) as usize,
@@ -439,6 +454,15 @@ impl Pass {
             cmd.SetComputeRootShaderResourceView(1, self.top.GetGPUVirtualAddress());
             cmd.SetComputeRootShaderResourceView(2, self.mesh.GetGPUVirtualAddress());
             cmd.SetComputeRootDescriptorTable(3, gpu);
+            cmd.SetComputeRootUnorderedAccessView(4, self.environment.GetGPUVirtualAddress());
+            // One 8x8 group samples the scene once per car. All shading
+            // workgroups then share its exposure and occlusion estimate.
+            let marker = if serial == 0 { -2.0f32 } else { -1.0f32 };
+            cmd.SetComputeRoot32BitConstant(0, marker.to_bits(), 42);
+            cmd.ResourceBarrier(&[order(&self.environment)]);
+            cmd.Dispatch(1, 1, 1);
+            cmd.ResourceBarrier(&[order(&self.environment)]);
+            cmd.SetComputeRoot32BitConstant(0, params[10][2].to_bits(), 42);
             cmd.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
             cmd.ResourceBarrier(&[order(out)]);
         }
