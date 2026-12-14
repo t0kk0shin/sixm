@@ -37,6 +37,8 @@ mod damage;
 mod discord;
 mod paint_factory;
 mod vehicle_lights;
+#[cfg(windows)]
+mod vehicle_lab;
 mod vehicle_looks;
 mod vehicle_paint;
 mod directory;
@@ -283,6 +285,8 @@ fn main(m: Mod) {
     m.on_unload(move || startup::stop(&stopping));
     let ticker = m.clone();
     let mut checked = false;
+    #[cfg(windows)]
+    let mut car_lab = vehicle_lab::Session::start(&m);
     m.on_tick(move || {
         let _working = crash_place::Working::now();
         // Not while the mod loads: it asks for the title, which may not be
@@ -304,6 +308,10 @@ fn main(m: Mod) {
         drive::tick(&ticker);
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
+        #[cfg(windows)]
+        if let Some(lab) = car_lab.as_mut() {
+            lab.tick(&ticker);
+        }
         if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         far_cars::finish_frame(&ticker);
