@@ -4,10 +4,10 @@ A Windows loopback experiment based on SixM `4665141`, the project's [stream-fil
 
 | What to review | What draws the car | Starting point |
 |---|---|---|
-| A Tern hood profile on a Tulip | The game's own body draw with the stock paint, rig and collision | [Panel experiment](panel/README.md) and [portable Rust API](panel/panel.rs) |
+| Tern hood triangles on a Tulip | The game's own body draw with the stock paint, rig and collision | [Panel experiment](panel/README.md) and [portable Rust API](panel/panel.rs) |
 | The complete Tern 06 coupe | An optional D3D12 pass using the live chassis and rendered view | [Renderer](renderer/vehicle.rs) and [chassis binding](../../mods/sixm/src/vehicle_lab/chassis.rs) |
 
-The game owns the networked chassis, seats, drivetrain and suspension in both cases. The preview hides its stock body only after a successful draw. The panel experiment keeps the stock draw. Neither build registers a new vehicle type or changes its collision. A working car body on an unmodified runner is still an open goal. Use the same research revision on the client and server.
+The game owns the networked chassis, seats, drivetrain and suspension in both cases. The preview hides its stock body only after a successful draw. The panel experiment fits source triangles into the available hood clusters and keeps the stock draw. Its height-only control remains available. Neither build registers a new vehicle type or changes its collision. A working car body on an unmodified runner is still an open goal. Use the same research revision on the client and server.
 
 ## Follow one frame
 

@@ -12,6 +12,11 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 const LIMIT: usize = 220_000;
 
 mod fit;
+mod paint;
+mod patch;
+mod seams;
+mod skin;
+mod source;
 mod tern;
 mod triangles;
 pub(crate) use fit::Replacement;

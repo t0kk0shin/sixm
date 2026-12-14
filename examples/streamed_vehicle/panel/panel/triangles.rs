@@ -55,6 +55,10 @@ impl Layout {
     pub fn encoded(&self, p: V) -> Option<[u8; 8]> {
         self.grid.quantize(self.from_grid(p))
     }
+    pub fn projected(&self, p: V) -> Option<V> {
+        let word = u64::from_le_bytes(self.encoded(p)?);
+        Some(self.from_grid(self.grid.point(codec::unpack(word))))
+    }
     pub fn normal(&self, bytes: &[u8], i: usize) -> Option<V> {
         if i >= self.count {
             return None;

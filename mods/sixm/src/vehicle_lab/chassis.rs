@@ -104,6 +104,7 @@ pub(super) struct Chassis {
     next_log: Option<Instant>,
     offset: f32,
     seated: bool,
+    pub bonnet: Option<bool>,
     last_request: Option<Instant>,
     observer: bool,
 }
@@ -168,6 +169,7 @@ impl Chassis {
         hash: &str,
         now: Instant,
     ) -> Option<([f32; 4], [f32; 4])> {
+        let bonnet = self.bonnet.take();
         let old_id = self.seen.map(|x| x.0);
         if !self.observer
             && old_id.is_none()
@@ -342,7 +344,29 @@ impl Chassis {
                 m.log(&format!("vehicle drive: requested seat #{id}, sent={ok}"));
             }
         }
+        if let Some(open) = bonnet
+            && ours
+            && !self.observer
+            && old_id == Some(id)
+            && ((self.seated
+                && world::vehicle_of(m, ped) == Some(car)
+                && world::ped_in_seat(m, car, -1) == Some(ped))
+                || (!self.seat
+                    && game::in_any_vehicle(m, ped) == Some(false)
+                    && game::coords(m, ped).is_some_and(|p| p.distance(at) < 10.)
+                    && world::seat_occupant(m, car, -1) == Some(None)))
+            && world::velocity(m, car).distance(larp_mod_api::Vector3::new(0., 0., 0.)) < 0.08
+        {
+            world::set_door(m, car, 4, open);
+            m.log(&format!(
+                "vehicle inspection: bonnet request open={open} id={id}"
+            ));
+        }
         if self.next_log.is_none_or(|t| now >= t) {
+            if std::env::var("SIXM_HOOD_CAMERA").as_deref() == Ok("1") {
+                let angle = larp_mod_api::script::vehicle::get_vehicle_door_angle_ratio(m, car, 4);
+                m.log(&format!("vehicle inspection: bonnet angle={angle:?}"));
+            }
             self.next_log = Some(now + Duration::from_millis(500));
             let h = m
                 .call(

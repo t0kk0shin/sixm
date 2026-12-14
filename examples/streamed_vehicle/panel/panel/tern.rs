@@ -4,6 +4,7 @@ use super::codec::num;
 use std::{io::Read, path::Path};
 
 pub(super) struct Surface {
+    pub original: super::source::Originals,
     // Sample heights at a regular apron of lateral and longitudinal points.
     heights: [[f32; 17]; 17],
 }
@@ -77,9 +78,17 @@ impl Surface {
             Some((p, num(b, attr + 28 * i + 12)?))
         };
         let mut h = [[-1.0f32; 17]; 17];
+        let mut original = super::source::Originals::default();
         // Sample only the red outer skin, excluding the cab, trim, glass and wheels.
         for j in (0..num_body).step_by(3) {
             let (a, mat) = get(j)?;
+            if matches!(mat, 0x002248fa | 0x011f1812) && a[1] >= 0.84 {
+                let (b, m) = get(j + 1)?;
+                let (c, n) = get(j + 2)?;
+                if m == mat && n == mat {
+                    original.add([a, b, c], mat)?
+                }
+            }
             if mat >> 24 != 0 || (mat & 255) < 220 || ((mat >> 8) & 255) > 150 || a[1] < 0.48 {
                 continue;
             }
@@ -108,7 +117,10 @@ impl Surface {
         if h.iter().flatten().any(|z| !(0.5..0.86).contains(z)) {
             return None;
         }
-        Some(Self { heights: h })
+        Some(Self {
+            heights: h,
+            original,
+        })
     }
     pub fn height(&self, x: f32, y: f32) -> f32 {
         let u = (8. + 8. * x).clamp(0., 16.);
@@ -140,6 +152,16 @@ mod tests {
             mesh.height(0.95, 0.52),
         ];
         eprintln!("Tern control heights {z:?}");
+        let hood = mesh.original.place(0.055).unwrap();
+        eprintln!(
+            "Verified Tern hood: {} points {} source faces and {} vent faces",
+            hood.points.len(),
+            hood.faces.len(),
+            mesh.original.slots.len()
+        );
+        assert!(hood.faces.len() > 300);
+        assert_eq!(mesh.original.slots.len(), 100);
+        assert!(hood.at([0.28, 1.4, 0.0]).is_some());
         assert!(z[0] > z[1] && z[1] > z[2] && (z[2] - 0.634).abs() < 0.003);
         assert!(Surface::verified(Path::new(&root), &sha, &"0".repeat(64)).is_none());
     }

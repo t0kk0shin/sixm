@@ -216,6 +216,39 @@ impl Session {
                 if a.iter().any(|v| !v.is_finite() || v.abs() > 20000.) {
                     return;
                 }
+                if op == "bonnet" && self.chassis.active {
+                    if std::env::var("SIXM_VEHICLE_NATIVE").as_deref() == Ok("1")
+                        && std::env::var("SIXM_HOOD_CAMERA").as_deref() == Ok("1")
+                    {
+                        self.chassis.bonnet = match a.as_slice() {
+                            [1.] => Some(true),
+                            [0.] => Some(false),
+                            _ => None,
+                        };
+                    }
+                    return;
+                }
+                if op == "vantage" && self.chassis.active {
+                    if std::env::var("SIXM_VEHICLE_NATIVE").as_deref() == Ok("1")
+                        && std::env::var("SIXM_HOOD_CAMERA").as_deref() == Ok("1")
+                        && game::in_any_vehicle(m, ped) == Some(false)
+                        && let Some([x, y, _, yaw]) = self.car
+                        && let [right, forward] = a.as_slice()
+                        && right.abs() <= 5.0
+                        && (2.85..=6.5).contains(forward)
+                        && (x - p.x).hypot(y - p.y) < 12.0
+                    {
+                        let (sn, cs) = yaw.sin_cos();
+                        let (tx, ty) =
+                            (x + right * cs - forward * sn, y + right * sn + forward * cs);
+                        let aim = (yaw + std::f32::consts::PI - right.atan2(forward - 1.5))
+                            .to_degrees()
+                            .rem_euclid(360.);
+                        m.log(&format!("vehicle inspection: ground position {tx:.2}, {ty:.2} suggested heading {aim:.2}"));
+                        crate::tp::ask_ground(tx, ty);
+                    }
+                    return;
+                }
                 if !matches!(op, "drive" | "park" | "watch" | "roads" | "probe" | "face") {
                     self.chassis.reset(m);
                 }

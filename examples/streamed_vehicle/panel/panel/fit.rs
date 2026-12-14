@@ -26,6 +26,7 @@ struct Profile {
 }
 pub(super) struct Trial {
     asset: Surface,
+    mesh: Option<super::source::Skin>,
     plans: Vec<Profile>,
     amount: f32,
 }
@@ -59,6 +60,35 @@ fn read_trial(root: PathBuf, tag: &str) -> Option<Trial> {
     let source = std::fs::read_to_string(&filename).ok()?;
     parse(&root, &source)
 }
+// Legacy numeric profiles select only the height experiment. A label
+// cannot change whether the caller receives replacement triangle bytes.
+fn mode(line: &str) -> Option<(bool, f32)> {
+    let (is_mesh, number) = match line.strip_prefix("mesh ") {
+        Some(value) => (true, value),
+        None => (false, line),
+    };
+    let amount = number.parse::<f32>().ok()?;
+    (0.01..=if is_mesh { 0.125 } else { 0.26 })
+        .contains(&amount)
+        .then_some((is_mesh, amount))
+}
+#[test]
+fn explicit_mesh_mode_is_bounded() {
+    assert_eq!(mode("0.072"), Some((false, 0.072)));
+    assert_eq!(mode("mesh 0.072"), Some((true, 0.072)));
+    assert_eq!(mode("0.26"), Some((false, 0.26)));
+    for malformed in [
+        "",
+        "0",
+        "mesh 0.126",
+        "mesh NaN",
+        "profile 0.072",
+        "mesh 0.072 extra",
+        "inf",
+    ] {
+        assert_eq!(mode(malformed), None);
+    }
+}
 pub(super) fn parse(root: &std::path::Path, source: &str) -> Option<Trial> {
     if source.len() > 8192 {
         return None;
@@ -66,10 +96,7 @@ pub(super) fn parse(root: &std::path::Path, source: &str) -> Option<Trial> {
     let mut lines = source.lines();
     let sha = lines.next()?;
     let key = lines.next()?;
-    let amount = lines.next()?.parse::<f32>().ok()?;
-    if !(0.01..=0.26).contains(&amount) {
-        return None;
-    }
+    let (authored, amount) = mode(lines.next()?)?;
     let mut plans = Vec::new();
     for row in lines {
         let mut words = row.split_ascii_whitespace();
@@ -124,13 +151,20 @@ pub(super) fn parse(root: &std::path::Path, source: &str) -> Option<Trial> {
         return None;
     }
     let asset = Surface::verified(root, sha, key)?;
+    let mesh = if authored {
+        Some(asset.original.place(amount)?)
+    } else {
+        None
+    };
     tracing::info!(
         parts = plans.len(),
+        authored,
         amount,
         source = "verified stream cache",
         "Tern local panel trial ready"
     );
     Some(Trial {
+        mesh,
         asset,
         plans,
         amount,
@@ -229,6 +263,21 @@ impl Trial {
         b: &[u8],
         target: (u64, u64),
     ) -> Option<Replacement> {
+        if let Some(shape) = &self.mesh {
+            let counts = [plan.count, plan.faces, plan.references, plan.clusters];
+            let result = super::skin::rebuild(&mut data, b, &plan.name, counts, shape);
+            if result.is_none() {
+                tracing::info!(part=%plan.name,"Tern matched both uploads but mesh transfer declined");
+            }
+            let (changed, indices) = result?;
+            return Some(Replacement {
+                name: plan.name.clone(),
+                target,
+                data,
+                changed,
+                indices: Some(indices),
+            });
+        }
         let changed = fit(plan, &mut data, b, &self.asset, self.amount);
         if changed.is_none() {
             tracing::info!(name=%plan.name,"Tern matched both uploads but layout or fit declined");
@@ -263,7 +312,7 @@ fn rise([x, y, z]: V, asset: &Surface, amount: f32) -> f32 {
         * (1. - smooth(0.60, 0.70, z));
     (amount + crown * 1.25).clamp(0., 0.29) * blend
 }
-fn store_oct(n: V, base: u32) -> Option<u32> {
+pub(super) fn store_oct(n: V, base: u32) -> Option<u32> {
     let [x, y, z] = codec::normal(n)?;
     let r = 1. / (x.abs() + y.abs() + z.abs());
     let (mut u, mut v) = (x * r, y * r);
@@ -425,6 +474,7 @@ mod safeguards {
             Trial {
                 asset,
                 plans: vec![part],
+                mesh: None,
                 amount: 0.12,
             },
             points,
