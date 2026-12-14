@@ -31,6 +31,8 @@ pub(crate) struct Session {
     shot: u32,
     ready: u32,
     count: u64,
+    expected: Option<String>,
+    connected: Option<std::sync::Arc<larp_net::streams::Downloads>>,
 }
 impl Session {
     pub(crate) fn start(m: &Mod) -> Option<Self> {
@@ -38,6 +40,15 @@ impl Session {
             return None;
         }
         let control = PathBuf::from(std::env::var_os("SIXM_VEHICLE_CONTROL")?);
+        let expected=std::env::var("SIXM_VEHICLE_HASH").ok();
+        if let Some(hash)=&expected {
+            if hash.len()!=64 || !hash.bytes().all(|x|x.is_ascii_hexdigit()) {return None;}
+            let cache=m.data_dir().join("stream-cache").join(hash);
+            if PathBuf::from(std::env::var_os("SIXM_VEHICLE_FILE")?)!=cache {
+                m.log("vehicle stream: renderer should only open the pinned cache item");
+                return None;
+            }
+        }
         // SAFETY: the main executable outlives this mod. This is the local lab's versioned
         // renderer extension with the repr(C) Frame ABI agreed between the two builds.
         let send = unsafe {
@@ -63,11 +74,14 @@ impl Session {
             shot: 0,
             ready: 0,
             count: 0,
+            expected,
+            connected: None,
         })
     }
     pub(crate) fn tick(&mut self, m: &Mod) {
         let now = Instant::now();
         if !net::joined() || !world::screen_faded_in(m) {
+            if !net::joined() { self.connected=None; }
             if self.ready > 0 {
                 (self.send)(Frame::default());
                 self.ready = 0;
@@ -75,6 +89,14 @@ impl Session {
                 self.previous.clear();
             }
             return;
+        }
+        if let Some(hash)=&self.expected {
+            let Some(current)=net::with_client(|c|c.downloads.clone()).flatten() else {return};
+            if !self.connected.as_ref().is_some_and(|d|std::sync::Arc::ptr_eq(d,&current)) {
+                let Some((size,received,us))=current.verified(hash) else {return};
+                self.connected=Some(current);
+                m.log(&format!("vehicle stream: verified {} size={size} received={received} reused={} time_us={us}", &hash[..12], size-received));
+            }
         }
         self.ready = self.ready.saturating_add(1);
         if self.ready < 35 {
@@ -99,6 +121,10 @@ impl Session {
             return;
         };
         let camera = [cam.x, cam.y, cam.z, rot.z];
+        // Avoid positioning the car at the camera of a transition shot.
+        if (cam.x-p.x).hypot(cam.y-p.y)>28.0 || (cam.z-p.z).abs()>15.0 {
+            return;
+        }
         if !camera.iter().all(|v| v.is_finite()) || !rot.x.is_finite() {
             return;
         }
