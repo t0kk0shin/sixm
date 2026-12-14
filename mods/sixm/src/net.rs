@@ -565,6 +565,15 @@ pub fn with_client<R>(f: impl FnOnce(&Client) -> R) -> Option<R> {
     net().client.as_ref().map(f)
 }
 
+/// The vehicle experiment is only enabled on an explicitly selected loopback server.
+#[cfg(windows)]
+pub(crate) fn with_local_vehicle_client<R>(f: impl FnOnce(&Client) -> R) -> Option<R> {
+    let n = net();
+    let address = n.server.as_deref()?.parse::<std::net::SocketAddr>().ok()?;
+    if !address.ip().is_loopback() { return None; }
+    n.client.as_ref().filter(|c| c.joined()).map(f)
+}
+
 /// `f` with the client or none (the resources' tick: they stop without one).
 pub fn with_client_or_none<R>(f: impl FnOnce(Option<&Client>) -> R) -> R {
     f(net().client.as_ref())
@@ -939,6 +948,13 @@ pub fn tick(m: &Mod) {
                 }
             }
             combat::event(m, client, &view_now, &e);
+            #[cfg(windows)]
+            if let Event::Script { name, args } = &e
+                && name == "sixm-vehicle:bind"
+                && n.server.as_deref().and_then(|s| s.parse::<std::net::SocketAddr>().ok()).is_some_and(|a| a.ip().is_loopback())
+            {
+                crate::vehicle_lab::binding(client, args);
+            }
             if let Event::Script { name, args } = &e
                 && name == "sixm:traffic"
             {

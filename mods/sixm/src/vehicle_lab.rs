@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+mod chassis;
+pub(crate) use chassis::binding;
 
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
@@ -33,6 +35,7 @@ pub(crate) struct Session {
     count: u64,
     expected: Option<String>,
     connected: Option<std::sync::Arc<larp_net::streams::Downloads>>,
+    chassis: chassis::Chassis,
 }
 impl Session {
     pub(crate) fn start(m: &Mod) -> Option<Self> {
@@ -40,11 +43,13 @@ impl Session {
             return None;
         }
         let control = PathBuf::from(std::env::var_os("SIXM_VEHICLE_CONTROL")?);
-        let expected=std::env::var("SIXM_VEHICLE_HASH").ok();
-        if let Some(hash)=&expected {
-            if hash.len()!=64 || !hash.bytes().all(|x|x.is_ascii_hexdigit()) {return None;}
-            let cache=m.data_dir().join("stream-cache").join(hash);
-            if PathBuf::from(std::env::var_os("SIXM_VEHICLE_FILE")?)!=cache {
+        let expected = std::env::var("SIXM_VEHICLE_HASH").ok();
+        if let Some(hash) = &expected {
+            if hash.len() != 64 || !hash.bytes().all(|x| x.is_ascii_hexdigit()) {
+                return None;
+            }
+            let cache = m.data_dir().join("stream-cache").join(hash);
+            if PathBuf::from(std::env::var_os("SIXM_VEHICLE_FILE")?) != cache {
                 m.log("vehicle stream: renderer should only open the pinned cache item");
                 return None;
             }
@@ -76,12 +81,18 @@ impl Session {
             count: 0,
             expected,
             connected: None,
+            chassis: chassis::Chassis::default(),
         })
     }
     pub(crate) fn tick(&mut self, m: &Mod) {
         let now = Instant::now();
-        if !net::joined() || !world::screen_faded_in(m) {
-            if !net::joined() { self.connected=None; }
+        let local = net::with_local_vehicle_client(|c| c.downloads.clone()).flatten();
+        if local.is_none() || !world::screen_faded_in(m) {
+            if local.is_none() {
+                self.connected = None;
+                self.chassis.reset(m);
+            }
+            self.chassis.restore(m);
             if self.ready > 0 {
                 (self.send)(Frame::default());
                 self.ready = 0;
@@ -90,11 +101,19 @@ impl Session {
             }
             return;
         }
-        if let Some(hash)=&self.expected {
-            let Some(current)=net::with_client(|c|c.downloads.clone()).flatten() else {return};
-            if !self.connected.as_ref().is_some_and(|d|std::sync::Arc::ptr_eq(d,&current)) {
-                let Some((size,received,us))=current.verified(hash) else {return};
-                self.connected=Some(current);
+        if let Some(hash) = &self.expected {
+            let Some(current) = local else { return };
+            if !self
+                .connected
+                .as_ref()
+                .is_some_and(|d| std::sync::Arc::ptr_eq(d, &current))
+            {
+                let Some((size, received, us)) = current.verified(hash) else {
+                    return;
+                };
+                self.chassis.reset(m);
+                self.previous.clear();
+                self.connected = Some(current);
                 m.log(&format!("vehicle stream: verified {} size={size} received={received} reused={} time_us={us}", &hash[..12], size-received));
             }
         }
@@ -121,8 +140,14 @@ impl Session {
             return;
         };
         let camera = [cam.x, cam.y, cam.z, rot.z];
-        // Avoid positioning the car at the camera of a transition shot.
-        if (cam.x-p.x).hypot(cam.y-p.y)>28.0 || (cam.z-p.z).abs()>15.0 {
+        // A wide or cinematic shot is valid for an already bound server car.
+        // The distance check protects only camera-relative placement.
+        if crate::tp::busy()
+            || (!self.chassis.active
+                && ((cam.x - p.x).hypot(cam.y - p.y) > 28.0 || (cam.z - p.z).abs() > 15.0))
+        {
+            self.chassis.restore(m);
+            (self.send)(Frame::default());
             return;
         }
         if !camera.iter().all(|v| v.is_finite()) || !rot.x.is_finite() {
@@ -141,7 +166,64 @@ impl Session {
                 if a.iter().any(|v| !v.is_finite() || v.abs() > 20000.) {
                     return;
                 }
+                if !matches!(op, "drive" | "park" | "watch" | "roads" | "probe" | "face") {
+                    self.chassis.reset(m);
+                }
                 match (op, a.as_slice()) {
+                    ("drive" | "park" | "watch", [_, _, offset, _, ..])
+                        if self.connected.is_some() =>
+                    {
+                        self.chassis.start(op == "drive", *offset, op == "watch");
+                        // Warm the renderer at the player's location while waiting for the object.
+                        self.car = Some([p.x, p.y, p.z - 8., 0.]);
+                    }
+                    ("roads", _) => {
+                        m.log(&format!(
+                            "vehicle roads: standing {:.2},{:.2},{:.2} heading={:?}",
+                            p.x,
+                            p.y,
+                            p.z,
+                            world::heading(m, ped)
+                        ));
+                        let mut nearby = Vec::new();
+                        for x in -3..=3 {
+                            for y in -3..=3 {
+                                let at = larp_mod_api::Vector3::new(
+                                    p.x + x as f32 * 47.,
+                                    p.y + y as f32 * 47.,
+                                    p.z,
+                                );
+                                if let Some(car) = world::closest_vehicle(m, at, 42., 0)
+                                    && !nearby.contains(&car)
+                                    && let Some(q) = game::coords(m, car)
+                                {
+                                    nearby.push(car);
+                                    let v = world::velocity(m, car);
+                                    m.log(&format!("vehicle roads: sample {:.3},{:.3},{:.3} heading={:?} speed={:.1}",q.x,q.y,q.z,world::heading(m,car),v.x.hypot(v.y)));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    ("probe", _) => {
+                        // Only inspect the public model catalogue. An unregistered key must never be spawned.
+                        let custom = 0x7369786d_67743372u64;
+                        m.log(&format!(
+                            "vehicle probe: catalogue stock={:?} lab-key={:?}",
+                            world::model_validity(m, world::DEFAULT_CAR),
+                            world::model_validity(m, custom)
+                        ));
+                        return;
+                    }
+                    ("travel", [x, y, ..]) if game::in_any_vehicle(m, ped) == Some(false) => {
+                        self.flags = 0;
+                        self.car = None;
+                        crate::tp::ask_ground(*x, *y);
+                    }
+                    ("face", [heading, ..]) if game::in_any_vehicle(m, ped) == Some(false) => {
+                        let _ = world::set_heading(m, ped, *heading);
+                        return;
+                    }
                     ("off", _) => {
                         self.flags = 0;
                         self.car = None;
@@ -201,14 +283,31 @@ impl Session {
                 ));
             }
         }
+        let mut angles = [0.; 4];
+        let mut matched = false;
+        if self.chassis.active {
+            if let (Some(d), Some(hash)) = (&self.connected, &self.expected)
+                && let Some((pose, a)) = self.chassis.frame(m, ped, d, hash, now)
+            {
+                self.car = Some(pose);
+                angles = a;
+                matched = true;
+            } else {
+                self.chassis.restore(m);
+                self.car = Some([p.x, p.y, p.z - 8., 0.]);
+            }
+        }
         let status = (self.send)(Frame {
             car: self.car.unwrap_or_default(),
             camera,
             options: [rot.x, self.gains[0], self.gains[1], 0.],
             flags: self.flags,
             shot: self.shot,
-            ..Frame::default()
+            angles,
         });
+        if self.chassis.active {
+            self.chassis.render_result(m, matched && status == 2)
+        }
         if self.count.is_multiple_of(180) {
             m.log(&format!(
                 "vehicle lab: frame {} status={status} camera={camera:?} pitch={}",
