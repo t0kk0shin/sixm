@@ -165,11 +165,17 @@ pub struct Downloads {
     stop:AtomicBool,
     received:AtomicU64,
     reused:AtomicU64,
+    verified:Mutex<BTreeMap<String,(u64,u64,u64)>>,
 }
 impl Downloads {
     pub fn new(root:PathBuf)->Arc<Self> {
         Arc::new(Self {root,state:Mutex::default(),stop:AtomicBool::new(false),
-            received:AtomicU64::new(0),reused:AtomicU64::new(0)})
+            received:AtomicU64::new(0),reused:AtomicU64::new(0),verified:Mutex::default()})
+    }
+    /// Only for bytes verified during this connection. (Size, bytes received, microseconds.)
+    pub fn verified(&self, expected: &str) -> Option<(u64,u64,u64)> {
+        if self.stop.load(Relaxed) { return None; }
+        self.verified.lock().ok()?.get(expected).copied()
     }
     pub fn cancel(&self) { self.stop.store(true,Relaxed); }
     /// Refresh browser admission only during an explicit prompt or progress.
@@ -237,16 +243,22 @@ impl Downloads {
     }
 
     fn one(&self,conn:&Connection,i:usize,r:&Row)->io::Result<()> {
+        let started=Instant::now();
+        let record=|n| {
+            self.verified.lock().unwrap().insert(r.hash.clone(), (r.size,n,started.elapsed().as_micros() as u64));
+        };
         let dest=self.root.join(&r.hash);
         if verify(&dest,r,&self.stop)? {
             // Touch a verified cache hit. No server-provided timestamp.
             File::options().write(true).open(dest)?.set_modified(SystemTime::now())?;
             self.reused.fetch_add(r.size,Relaxed);
+            record(0);
             return Ok(());
         }
         space(free(&self.root)?,r.size)?;
         let tmp=dest.with_extension("part");
         let (mut file,mut at)=resume(&tmp,r.size,&self.stop)?;
+        let offset=at;
         self.reused.fetch_add(at,Relaxed);
         if at<r.size {
             tokio::runtime::Handle::current().block_on(async {
@@ -269,7 +281,9 @@ impl Downloads {
         file.sync_data()?;
         drop(file);
         if !verify(&tmp,r,&self.stop)? {return Err(io::Error::other("hash mismatch"));}
-        fs::rename(tmp,dest)
+        fs::rename(tmp,dest)?;
+        record(r.size-offset);
+        Ok(())
     }
 
     async fn transfer(self:Arc<Self>,conn:Connection,rows:Vec<Row>,required:bool)->io::Result<()> {

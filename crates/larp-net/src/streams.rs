@@ -32,7 +32,7 @@ fn component(s: &str) -> bool {
 
 fn allowed(p: &str) -> bool {
     p.len() <= 180 && p.split('/').count() <= 8 && p.split('/').all(component)
-        && matches!(p.to_ascii_lowercase().rsplit('.').next(), Some("ydr"|"yft"|"ytd"|"ydd"|"ymap"|"ytyp"|"ybn"))
+        && matches!(p.to_ascii_lowercase().rsplit('.').next(), Some("ydr"|"yft"|"ytd"|"ydd"|"ymap"|"ytyp"|"ybn"|"s6car"))
         && p.rsplit('/').next().is_some_and(|s| s.matches('.').count()==1)
 }
 
