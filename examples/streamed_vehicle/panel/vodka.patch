@@ -1,0 +1,290 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 598ca83..d6452a1 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -36,6 +36,11 @@ fn main() {
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
++    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
++        // Match MSVC's exports when linking this test binary with GNU ld.
++        let def=PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("agility.def");
++        std::fs::write(&def,"EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\n").unwrap();
++        println!("cargo:rustc-link-arg-bin=vodka={}",def.display());
+     }
+     replacements();
+     build_id();
+diff --git a/apps/larp/src/pieces.rs b/apps/larp/src/pieces.rs
+index bb23c92..3773c09 100644
+--- a/apps/larp/src/pieces.rs
++++ b/apps/larp/src/pieces.rs
+@@ -126,7 +126,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
+         larp_hle::wcheap::creating(before.bind, before.mem_flags, allocates, data);
+     }
+     // SAFETY: as above.
+-    let ok = unsafe { create_buffer(buf, init) };
++    let ok = unsafe { create_buffer(buf, init, !allocates) };
+     if wcheap {
+         if ok {
+             // SAFETY: as above.
+@@ -147,7 +147,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
+ ///
+ /// # Safety
+ /// `buf` is a live buffer object; `init` null or its initial data.
+-unsafe fn create_buffer(buf: usize, init: usize) -> bool {
++unsafe fn create_buffer(buf: usize, init: usize, placed: bool) -> bool {
+     let a = at();
+     let c = &a.p.calls;
+     // SAFETY: by the contract, throughout.
+@@ -189,7 +189,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
+         let (gpu, system) = if larp_hle::pieces::holds(memory, 1) {
+             (memory, larp_hle::pieces::system(memory).unwrap_or(memory))
+         } else {
+-            piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
++            piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind, placed);
+             (piece.unwrap_or(memory), memory)
+         };
+         // SAFETY: the title's test, one argument.
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index cfe2187..5a5f3d4 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -42,6 +42,7 @@ pub mod heapfeed;
+ mod passes;
+ pub mod pager;
+ pub mod pieces;
++mod panel;
+ /// Streamed mip levels on the card, under handles (in the title's memory's place).
+ pub mod mips;
+ mod detile_gpu;
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index ef08b56..ed2a7f9 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -229,6 +229,8 @@ struct Piece {
+     kind: Kind,
+     /// A program was declared to write it.
+     written: bool,
++    /// A subsequent fill takes precedence over a replacement on first load.
++    refilled: bool,
+     /// The chunks of its buffer it lies on, where the buffer is a reserved
+     /// one: they keep their memory while this is held.
+     span: Option<crate::sparse::Span>,
+@@ -644,7 +646,7 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
+ /// are now on their way up. None for memory outside the arena, and
+ /// (counted) when the card or the range has no room: the buffer is then
+ /// served from title memory as any other.
+-pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
++pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16, placed: bool) -> Option<u64> {
+     if RANGE[1].load(Relaxed) == 0 {
+         return None;
+     }
+@@ -712,6 +714,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+                 bind,
+                 kind,
+                 written: false,
++                refilled: false,
+                 span,
+                 #[cfg(feature = "diagnostics")]
+                 bound: false,
+@@ -726,7 +729,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+     add(MADE + kind as usize, 1);
+     #[cfg(feature = "diagnostics")]
+     made_bind(bind, kind, vtable);
+-    go_up(address, id, system, len, 0);
++    go_up(address, id, system, len, 0, Some(placed));
+     add(MADE_BYTES, len as u64);
+     #[cfg(feature = "diagnostics")]
+     add(MADE_US, began.elapsed().as_micros() as u64);
+@@ -762,34 +765,166 @@ pub fn ended(object: usize, system: usize) {
+     }
+ }
+
++/// Fill a new, bounded host upload. Both default and test uploads use this
++/// existing short-lived mapping. No pointer is retained after fill returns.
++fn prepare_upload<T>(
++    len: usize,
++    fill: impl FnOnce(&mut [u8]) -> T,
++) -> Option<(ID3D12Resource, u64, T)> {
++    let (buffer, offset, data) = upload(len as u64)?;
++    // SAFETY: the upload memory cut for exactly these bytes and exclusively
++    // borrowed by fill. The buffer is live throughout the closure.
++    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
++    let result = fill(into);
++    Some((buffer, offset, result))
++}
++
++struct PanelUpload {
++    request: crate::panel::Replacement,
++    vertices: (ID3D12Resource, u64),
++    indices: Option<(ID3D12Resource, u64)>,
++}
++
++impl PanelUpload {
++    fn new(request: crate::panel::Replacement, len: usize) -> Option<Self> {
++        let copy = |data: &[u8]| {
++            let (from, offset, ()) = prepare_upload(data.len(), |dst| dst.copy_from_slice(data))?;
++            Some((from, offset))
++        };
++        let indices = match &request.indices {
++            Some(index) if index.len() == len => Some(copy(index)?),
++            Some(_) => return None,
++            None => None,
++        };
++        let vertices = copy(&request.data)?;
++        Some(Self {
++            request,
++            vertices,
++            indices,
++        })
++    }
++
++    /// Invoked with the same lock used to submit the index copy. All checks
++    /// and allocations precede the commit. Either the pair is staged, or
++    /// the default source for both survives.
++    fn commit(
++        self,
++        s: &mut State,
++        address: u64,
++        id: u64,
++        len: usize,
++        original: &mut (ID3D12Resource, u64),
++    ) -> Option<()> {
++        use crate::panel::queue::{self, Live, Plan};
++        let Self {
++            request,
++            vertices: (from, offset),
++            indices,
++        } = self;
++        let (key, generation) = request.target;
++        let current = |p: &Piece| Live {
++            generation: p.id,
++            size: p.used,
++            updated: p.written || p.refilled,
++        };
++        if address == key || !current(s.pieces.get(&address)?).matches(id, len) {
++            return None;
++        }
++        let old = s.pieces.get(&key)?;
++        let slot = s.buffers.get(&old.slot)?;
++        let pending = s
++            .copies
++            .iter()
++            .enumerate()
++            .rev()
++            .filter(|(_, c)| c.to == slot.resource)
++            .map(|(i, c)| (i, c.at, c.len));
++        let bytes = request.data.len();
++        let plan = queue::plan(
++            current(old),
++            generation,
++            old.offset,
++            bytes,
++            pending,
++            MOST.saturating_sub(s.bytes),
++        )?;
++        match plan {
++            Plan::Swap(i) => {
++                let pending = s.copies.get_mut(i)?;
++                pending.from = from;
++                pending.offset = offset;
++            }
++            Plan::Append => {
++                // An ordinary render submission may occur while validation
++                // is in progress. Pair a fresh, full copy with the first index
++                // upload. Never retain an old mapping or edit a submitted list.
++                s.copies.push(crate::host::CopyUp {
++                    class: crate::host::CopyClass::Pieces,
++                    to: slot.resource.clone(),
++                    from,
++                    offset,
++                    at: old.offset,
++                    len: bytes as u64,
++                });
++                s.bytes += bytes as u64;
++            }
++        }
++        let new_faces = indices.is_some();
++        if let Some(new_indices) = indices {
++            *original = new_indices;
++        }
++        tracing::info!(part=%request.name,changed=request.changed,bytes,?plan,new_faces,"Tern panel staged");
++        Some(())
++    }
++}
++
+ /// `len` bytes of the system copy at `system` go up to `at` bytes into the
+ /// piece `id` at `address`, queued for the next submission; dropped if the
+ /// piece is gone by then.
+-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
++fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, placed: Option<bool>) {
+     if len == 0 {
+         return;
+     }
+     wait_for_room(len as u64);
+-    let upload = upload(len as u64);
+-    let Some((buffer, offset, data)) = upload else {
++    let upload = prepare_upload(len, |into| {
++        crate::panel::stage(into, placed, system, (address, id), |dst| {
++            crate::host::read_title(system as *const u8, dst)
++        })
++    });
++    let Some((buffer, offset, (read, offer))) = upload else {
+         add(NO_UPLOAD, 1);
+-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
++        said_once(
++            &SAID_UPLOAD,
++            "pieces: no upload memory; a piece's bytes did not go up (said once; counted)",
++        );
+         release_room(len as u64);
+         return;
+     };
+-    // SAFETY: the upload memory cut for these `len` bytes.
+-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+-    if !crate::host::read_title(system as *const u8, into) {
++    if !read {
+         add(UNREADABLE, 1);
+     }
++    let proposal = offer.and_then(|request| PanelUpload::new(request, len));
++    let mut source = (buffer, offset);
+     let mut g = state();
+     let s = g.get_or_insert_with(State::default);
+-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
++    let Some(to) = s
++        .pieces
++        .get(&address)
++        .filter(|p| p.id == id)
++        .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+     else {
+         s.bytes = s.bytes.saturating_sub(len as u64);
+         return;
+     };
+     let (to, offset_in) = to;
++
++    if let Some(proposal) = proposal {
++        let part = proposal.request.name.clone();
++        if proposal.commit(s, address, id, len, &mut source).is_none() {
++            tracing::info!(%part, "Tern panel skipped: pair expired, changed or over budget");
++        }
++    }
++    let (buffer, offset) = source;
+     s.copies.push(crate::host::CopyUp {
+         class: crate::host::CopyClass::Pieces,
+         to,
+@@ -865,6 +1000,7 @@ pub(crate) fn filled(system: usize, len: usize) {
+                 }
+                 let from = a.max(p.system);
+                 let to = b.min(p.system + p.used);
++                p.refilled |= to > from;
+                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
+             })
+             .collect()
+@@ -873,7 +1009,7 @@ pub(crate) fn filled(system: usize, len: usize) {
+         add(FILLS_NO_PIECE, 1);
+     }
+     for (address, id, from, n, at) in found {
+-        go_up(address, id, from, n, at);
++        go_up(address, id, from, n, at, None);
+         add(FILLS, 1);
+         add(FILL_BYTES, n as u64);
+     }

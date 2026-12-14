@@ -1,0 +1,13 @@
+/target/
+*.log
+*.from
+*.to
+*.big
+*.ready
+*.s6car
+*.bin
+*.txt
+*.raw
+*.glb
+*.png
+*.mp4
