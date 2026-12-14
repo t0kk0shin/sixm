@@ -40,6 +40,7 @@ mod paint_factory;
 mod vehicle_lights;
 mod vehicle_looks;
 mod vehicle_paint;
+pub mod panel_fit;
 mod directory;
 mod carinput;
 mod drive;
