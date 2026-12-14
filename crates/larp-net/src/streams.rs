@@ -219,14 +219,23 @@ fn quantum((player,server):(u32,u32))->usize {
 fn cost(n:usize,rate:u32)->Duration {
     Duration::from_secs_f64(n as f64 / (1024.0 * rate.max(1) as f64))
 }
+// Keep the rate clock on its original schedule after a late wake. Charging
+// every chunk from the instant we woke loses a timer tick per 16 KiB on
+// coarse timers. Limit catch-up to one 16 ms window and at most 256 KiB,
+// even after a long idle period. A new clock starts with no credit.
+fn charge(slot: Option<Instant>, now: Instant, bytes: usize, rate: u32) -> Instant {
+    let window = Duration::from_millis(16).min(cost(256 * 1024, rate));
+    let floor = now.checked_sub(window).unwrap_or(now);
+    slot.unwrap_or(now).max(floor) + cost(bytes, rate)
+}
 async fn reserve(peer:&Pace, global:&Pace, rates:(u32,u32), bytes:usize) {
     let mut p=peer.0.lock().await;
     if let Some(next)=*p && next>Instant::now() { tokio::time::sleep_until(next.into()).await; }
     let mut g=global.0.lock().await;
     if let Some(next)=*g && next>Instant::now() { tokio::time::sleep_until(next.into()).await; }
     let now=Instant::now();
-    *p=Some(now+cost(bytes,rates.0));
-    *g=Some(now+cost(bytes,rates.1));
+    *p=Some(charge(*p,now,bytes,rates.0));
+    *g=Some(charge(*g,now,bytes,rates.1));
 }
 
 pub(crate) struct Serving(tokio::task::JoinHandle<()>);
@@ -346,5 +355,40 @@ mod checks {
         assert!(timeout(Duration::from_millis(10),reserve(&peer,&global,(1,1),128)).await.is_err());
         assert!(global.0.try_lock().unwrap().is_none());
         assert!(peer.0.try_lock().is_ok());
+    }
+
+    #[test]
+    fn late_wakes_do_not_accumulate_per_chunk() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next = None;
+        // Model a machine that can only wake on 15.625 ms boundaries.
+        let tick = Duration::from_micros(15625);
+        for _ in 0..512 {
+            if next.is_some_and(|t| t > now) { now += tick; }
+            next = Some(charge(next, now, CHUNK, 8192));
+        }
+        assert_eq!(next.unwrap() - start, Duration::from_secs(1));
+        assert!(now - start <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn no_unbounded_credit_after_idle_or_rate_change() {
+        let old = Instant::now();
+        let now = old + Duration::from_secs(60);
+        for rate in [1, 512, 8192, 16384, 65536] {
+            let bytes = quantum((rate, rate));
+            let step = cost(bytes,rate);
+            assert_eq!(charge(None,now,bytes,rate),now+step);
+            assert_eq!(charge(Some(now+step),now,bytes,rate),now+step+step);
+            let mut next = old;
+            let mut sent = 0;
+            while next <= now {
+                next = charge(Some(next),now,bytes,rate);
+                sent += bytes;
+            }
+            assert!(sent <= 256 * 1024 + bytes);
+            assert!(cost(sent-bytes,rate) <= Duration::from_millis(16));
+        }
     }
 }
